@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>TecPet</title>
+<script src="//api.bitrix24.com/api/v1/"></script>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:13px;color:#1f2937;background:#fafbfc;padding:12px}
+  h2{font-size:11px;text-transform:uppercase;letter-spacing:.5px;color:#6b7280;margin:14px 0 6px;font-weight:600}
+  h2:first-child{margin-top:0}
+  .card{background:#fff;border:1px solid #e5e7eb;border-radius:6px;padding:10px;margin-bottom:8px}
+  .row{display:flex;justify-content:space-between;padding:3px 0;font-size:12px}
+  .row .k{color:#6b7280}
+  .row .v{color:#1f2937;font-weight:500;text-align:right;word-break:break-all;max-width:60%}
+  .pill{display:inline-block;padding:2px 8px;border-radius:10px;font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.3px}
+  .pill.ok{background:#d1fae5;color:#065f46}
+  .pill.warn{background:#fed7aa;color:#9a3412}
+  .pill.info{background:#dbeafe;color:#1e40af}
+  .empty{color:#9ca3af;font-size:12px;font-style:italic;padding:6px 0}
+  button{width:100%;padding:8px 10px;border:1px solid #e5e7eb;background:#fff;border-radius:6px;font-size:12px;cursor:pointer;font-weight:500;margin-top:4px;color:#1f2937}
+  button:hover{background:#f3f4f6;border-color:#d1d5db}
+  button.primary{background:#3b82f6;color:#fff;border-color:#3b82f6}
+  button.primary:hover{background:#2563eb}
+  .loading{text-align:center;padding:20px;color:#6b7280}
+  .err{background:#fee2e2;color:#991b1b;padding:8px;border-radius:6px;font-size:12px;margin-bottom:8px}
+  a{color:#3b82f6;text-decoration:none}
+  a:hover{text-decoration:underline}
+  .debug{margin-top:14px;padding-top:10px;border-top:1px dashed #e5e7eb;font-size:10px;color:#9ca3af;font-family:monospace}
+</style>
+</head>
+<body>
+<div id="app" class="loading">Carregando contexto…</div>
+<script>
+let DOMAIN = '';
+let DIALOG_ID = '';
+
+function el(s){const d=document.createElement('div');d.innerHTML=s;return d.firstElementChild}
+function esc(s){return String(s==null?'':s).replace(/[<>&"]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;'}[c]))}
+
+function bxCall(method, params){
+  return new Promise((resolve,reject)=>{
+    BX24.callMethod(method, params, function(r){
+      if(r.error()) reject(r.error()); else resolve(r.data());
+    });
+  });
+}
+
+async function loadCustomer(crmEntityType, crmEntityId){
+  const map = {LEAD:'crm.lead.get', CONTACT:'crm.contact.get', COMPANY:'crm.company.get', DEAL:'crm.deal.get'};
+  const fn = map[crmEntityType];
+  if(!fn) return null;
+  try { return await bxCall(fn, {id: crmEntityId}); } catch(e){ console.error(e); return null; }
+}
+
+async function loadRelatedDeals(contactId){
+  if(!contactId) return [];
+  try {
+    const r = await bxCall('crm.deal.list', {
+      filter:{CONTACT_ID: contactId},
+      select:['ID','TITLE','STAGE_ID','OPPORTUNITY','CURRENCY_ID','DATE_CREATE'],
+      order:{DATE_CREATE:'DESC'}
+    });
+    return (r||[]).slice(0,5);
+  } catch(e){ console.error(e); return []; }
+}
+
+function renderEntity(type, data){
+  if(!data) return '<div class="empty">Sem entidade CRM vinculada</div>';
+  const url = `https://${DOMAIN}/crm/${type.toLowerCase()}/details/${data.ID}/`;
+  const name = type==='COMPANY' ? data.TITLE : `${data.NAME||''} ${data.LAST_NAME||''}`.trim() || 'Sem nome';
+  const phone = (data.PHONE||[])[0]?.VALUE || '—';
+  const email = (data.EMAIL||[])[0]?.VALUE || '—';
+  return `
+    <div class="row"><span class="k">Nome</span><span class="v">${esc(name)}</span></div>
+    <div class="row"><span class="k">Telefone</span><span class="v">${esc(phone)}</span></div>
+    <div class="row"><span class="k">Email</span><span class="v">${esc(email)}</span></div>
+    <div class="row"><span class="k">ID</span><span class="v"><a href="${url}" target="_blank">#${data.ID} ↗</a></span></div>
+  `;
+}
+
+function renderDeals(deals){
+  if(!deals || deals.length===0) return '<div class="empty">Sem deals</div>';
+  return deals.map(d=>{
+    const url = `https://${DOMAIN}/crm/deal/details/${d.ID}/`;
+    const val = d.OPPORTUNITY ? `${d.CURRENCY_ID||''} ${parseFloat(d.OPPORTUNITY).toFixed(2)}` : '';
+    return `<div class="row"><span class="k"><a href="${url}" target="_blank">#${d.ID}</a> ${esc(d.TITLE||'').slice(0,28)}</span><span class="v">${esc(val)}</span></div>`;
+  }).join('');
+}
+
+async function fetchBackend(dealIds, leadId){
+  try {
+    const r = await fetch('https://n8n2.tec.pet/webhook/im-sidebar-data-claudio', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({dealIds: dealIds||[], leadId: leadId||null})
+    });
+    return await r.json();
+  } catch(e){ console.error('backend',e); return {tickets:[], chats:[]}; }
+}
+
+async function loadAssignee(userId){
+  if(!userId) return null;
+  try { const r = await bxCall('user.get',{ID:userId}); return r?.[0]||null; } catch(e){ return null; }
+}
+
+function fmtDate(d){
+  if(!d) return '';
+  try { return new Date(d).toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit',year:'2-digit'}); } catch(e){ return d; }
+}
+function fmtMoney(v,cur){
+  if(!v) return '';
+  const n = parseFloat(v);
+  return (cur||'BRL') + ' ' + n.toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2});
+}
+
+const UF = {
+  PLAN:'UF_CRM_1678125644913',
+  CATEGORY:'UF_CRM_1718299543030',
+  LICENSE_VALUE:'UF_CRM_1645005683088',
+  CNPJ:'UF_CRM_1645182865123',
+  RAZAO_SOCIAL:'UF_CRM_1645181337502',
+  SHOP_ID_DEAL:'UF_CRM_1728395097',
+  SHOP_ID_COMPANY:'UF_CRM_1728395131',
+  MODULOS:'UF_CRM_1716209731',
+  ONBOARDING_LINK:'UF_CRM_1715950072768'
+};
+
+function placementToEntityType(p){
+  // CRM_DEAL_DETAIL_TAB → DEAL
+  const m = /^CRM_(LEAD|DEAL|CONTACT|COMPANY)_DETAIL_TAB$/.exec(p||'');
+  return m ? m[1] : null;
+}
+
+async function boot(){
+  try {
+    const ctx = BX24.placement.info();
+    DOMAIN = BX24.getDomain();
+    const placementCode = ctx.placement || '';
+
+    let crmType = null, crmId = null, dialog = null;
+    const entType = placementToEntityType(placementCode);
+    if (entType) {
+      crmType = entType;
+      crmId = ctx.options && ctx.options.ID;
+    } else {
+      // IM_SIDEBAR
+      DIALOG_ID = (ctx.options && ctx.options.dialogId) || 'desconhecido';
+      try {
+        dialog = await bxCall('im.dialog.get', {dialog_id: DIALOG_ID});
+        crmType = dialog?.entities?.[0]?.crm_entity_type;
+        crmId = dialog?.entities?.[0]?.crm_entity_id;
+      } catch(e){ console.error('dialog.get',e); }
+    }
+
+    let primary = null, deals = [], assignee = null, shopId = null, leadId = null, dealIds = [];
+
+    if (crmType && crmId) primary = await loadCustomer(crmType, crmId);
+    if (primary?.ASSIGNED_BY_ID) assignee = await loadAssignee(primary.ASSIGNED_BY_ID);
+
+    if (crmType === 'LEAD') leadId = parseInt(crmId);
+
+    if (crmType === 'CONTACT') {
+      deals = await loadRelatedDeals(crmId);
+      dealIds = deals.map(d => parseInt(d.ID));
+    } else if (crmType === 'DEAL') {
+      dealIds = [parseInt(crmId)];
+      shopId = primary?.[UF.SHOP_ID_DEAL] || null;
+    } else if (crmType === 'COMPANY') {
+      shopId = primary?.[UF.SHOP_ID_COMPANY] || null;
+    }
+
+    const neonData = await fetchBackend(dealIds, leadId);
+
+    const linesUrl = `https://${DOMAIN}/contact_center/dialog_list/`;
+    let html = '';
+
+    if (dialog) {
+      html += '<h2>Chat</h2><div class="card">';
+      html += `<div class="row"><span class="k">Diálogo</span><span class="v">${esc((dialog.name||'').slice(0,40))}</span></div>`;
+      html += `<div class="row"><span class="k">Mensagens</span><span class="v">${dialog.message_count||0}</span></div>`;
+      html += `<div class="row"><span class="k">ID</span><span class="v">${esc(DIALOG_ID)}</span></div>`;
+      html += '</div>';
+    }
+
+    if (primary) {
+      const url = `https://${DOMAIN}/crm/${crmType.toLowerCase()}/details/${primary.ID}/`;
+      const name = crmType==='COMPANY' ? primary.TITLE :
+                   crmType==='DEAL'    ? primary.TITLE :
+                   `${primary.NAME||''} ${primary.LAST_NAME||''}`.trim() || 'Sem nome';
+      html += `<h2>${crmType} #${primary.ID}</h2><div class="card">`;
+      html += `<div class="row"><span class="k">${crmType==='DEAL'?'Título':'Nome'}</span><span class="v"><a href="${url}" target="_blank">${esc(name)} ↗</a></span></div>`;
+      if (crmType==='LEAD' || crmType==='CONTACT') {
+        const phone = (primary.PHONE||[])[0]?.VALUE || '—';
+        const email = (primary.EMAIL||[])[0]?.VALUE || '—';
+        html += `<div class="row"><span class="k">Telefone</span><span class="v">${esc(phone)}</span></div>`;
+        html += `<div class="row"><span class="k">Email</span><span class="v">${esc(email)}</span></div>`;
+      }
+      if (assignee) {
+        html += `<div class="row"><span class="k">Responsável</span><span class="v">${esc(assignee.NAME||'')} ${esc((assignee.LAST_NAME||'').slice(0,12))}</span></div>`;
+      }
+      if (crmType === 'DEAL') {
+        if (primary.STAGE_ID) html += `<div class="row"><span class="k">Stage</span><span class="v">${esc(primary.STAGE_ID)}</span></div>`;
+        if (primary[UF.PLAN]) html += `<div class="row"><span class="k">Plano</span><span class="v">#${esc(primary[UF.PLAN])}</span></div>`;
+        if (primary[UF.LICENSE_VALUE]) html += `<div class="row"><span class="k">Licença</span><span class="v">${esc(fmtMoney(primary[UF.LICENSE_VALUE]))}</span></div>`;
+        if (primary[UF.CNPJ]) html += `<div class="row"><span class="k">CNPJ</span><span class="v">${esc(primary[UF.CNPJ])}</span></div>`;
+      }
+      html += '</div>';
+    } else {
+      html += '<h2>Cliente</h2><div class="card"><div class="empty">Sem entidade CRM</div></div>';
+    }
+
+    if (shopId) {
+      html += '<h2>Shop TecPet</h2><div class="card">';
+      html += `<div class="row"><span class="k">ID</span><span class="v">${esc(shopId)}</span></div>`;
+      html += `<button class="primary" onclick="window.open('https://app.tec.pet/admin/shops/${esc(shopId)}','_blank')">Abrir no app.tec.pet ↗</button>`;
+      html += '</div>';
+    }
+
+    if (crmType === 'CONTACT' && deals.length > 0) {
+      html += '<h2>Deals do contato</h2><div class="card">';
+      deals.slice(0,5).forEach(d => {
+        const url = `https://${DOMAIN}/crm/deal/details/${d.ID}/`;
+        const val = d.OPPORTUNITY ? fmtMoney(d.OPPORTUNITY, d.CURRENCY_ID) : '';
+        html += `<div class="row"><span class="k"><a href="${url}" target="_blank">#${d.ID}</a> ${esc((d.TITLE||'').slice(0,22))}</span><span class="v">${esc(val)}</span></div>`;
+      });
+      html += '</div>';
+    }
+
+    if (neonData.tickets && neonData.tickets.length > 0) {
+      html += `<h2>Suporte recente (${neonData.tickets.length})</h2><div class="card">`;
+      neonData.tickets.forEach(t => {
+        html += `<div class="row"><span class="k">${fmtDate(t.event_start)}</span><span class="v">${esc((t.event_title||t.file_name||'—').slice(0,32))}</span></div>`;
+      });
+      html += '</div>';
+    }
+
+    if (neonData.chats && neonData.chats.length > 0) {
+      html += `<h2>Chats anteriores (${neonData.chats.length})</h2><div class="card">`;
+      neonData.chats.forEach(c => {
+        const rating = c.supervisor_rating ? `${c.supervisor_rating}/5` : '—';
+        html += `<div class="row"><span class="k">${fmtDate(c.last_msg_at)} · ${c.total_sessions||1}s</span><span class="v">${esc(c.supervisor_profile||'—')} · ${rating}</span></div>`;
+      });
+      html += '</div>';
+    }
+
+    html += '<h2>Ações</h2>';
+    if (!entType) html += `<button class="primary" onclick="window.open('${linesUrl}','_blank')">Contact Center ↗</button>`;
+    html += '<button onclick="location.reload()">Recarregar</button>';
+    html += `<div class="debug">v0.4 · ${placementCode} · ${new Date().toLocaleTimeString('pt-BR')}</div>`;
+
+    document.getElementById('app').innerHTML = html;
+    if (BX24.resizeWindow) try { BX24.resizeWindow(280, document.body.scrollHeight); } catch(e){}
+  } catch(e) {
+    document.getElementById('app').innerHTML = `<div class="err">Erro: ${esc(e.error_description || e.message || JSON.stringify(e))}</div>`;
+    console.error(e);
+  }
+}
+
+
+// Detect if running OUTSIDE Bitrix24 iframe context
+const insideBitrix = (window !== window.parent) && (typeof BX24 !== 'undefined');
+
+if (typeof BX24 === 'undefined') {
+  document.getElementById('app').innerHTML = `
+    <div class="err"><b>BX24.js indisponível</b><br>Este painel só funciona embutido no Bitrix24.</div>
+    <h2>Como abrir</h2>
+    <div class="card">
+      <div class="row"><span class="k">1.</span><span class="v">tecpet.bitrix24.com.br</span></div>
+      <div class="row"><span class="k">2.</span><span class="v">F5 na aba (cache de placements)</span></div>
+      <div class="row"><span class="k">3a.</span><span class="v">Abrir um chat → ícone TecPet · Cliente na sidebar à direita</span></div>
+      <div class="row"><span class="k">3b.</span><span class="v">Ou abrir um Deal/Lead/Contato → aba TecPet · Painel</span></div>
+    </div>
+    <div class="debug">v0.4 · contexto: ${window === window.parent ? 'top-level' : 'iframe'} · BX24: undefined</div>
+  `;
+} else {
+  // Timeout: se o Bitrix não enviar o init em 4s, BX24.init nunca chama o callback
+  let booted = false;
+  const timeout = setTimeout(() => {
+    if (!booted) {
+      document.getElementById('app').innerHTML = `
+        <div class="err"><b>Timeout aguardando Bitrix24</b><br>BX24.init não recebeu o handshake do portal em 4s.</div>
+        <div class="card">
+          <div class="row"><span class="k">Causa provável</span><span class="v">iframe não está dentro do Bitrix</span></div>
+          <div class="row"><span class="k">Solução</span><span class="v">abrir via placement no portal</span></div>
+        </div>
+        <button onclick="location.reload()">Tentar de novo</button>
+        <div class="debug">v0.4 · timeout · referrer=${esc(document.referrer||'none')}</div>
+      `;
+    }
+  }, 4000);
+
+  BX24.init(function() {
+    booted = true;
+    clearTimeout(timeout);
+    boot();
+  });
+}
+
+</script>
+</body>
+</html>
